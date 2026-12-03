@@ -49,6 +49,8 @@ limitations under the License.
 #include "tensorflow/core/platform/tstring.h"
 #include "tensorflow/core/public/session_options.h"
 #include "tensorflow/core/public/version.h"
+// NOTE: The way zstd is packaged in TF, we cannot include it as <zstd.h>.
+#include "zstd.h"  // NOLINT(build/include)
 
 namespace tensorflow {
 namespace {
@@ -128,6 +130,30 @@ std::string CompressZlibOrGzip(absl::string_view raw,
   CHECK_OK(buffer.Append(raw));
   CHECK_OK(buffer.Close());
   return compressed;
+}
+
+// Compresses `raw` into a single zstd frame whose header records
+// `Frame_Content_Size`, which `DecodeCompressed` requires.
+std::string CompressZstd(absl::string_view raw) {
+  const size_t bound = ZSTD_compressBound(raw.size());
+  std::string compressed(bound, '\0');
+  const size_t compressed_size = ZSTD_compress(
+      compressed.data(), bound, raw.data(), raw.size(), ZSTD_CLEVEL_DEFAULT);
+  CHECK(!ZSTD_isError(compressed_size))
+      << "ZSTD_compress failed: " << ZSTD_getErrorName(compressed_size);
+  compressed.resize(compressed_size);
+  return compressed;
+}
+
+// Compresses `raw` with `compression_type` (`"ZLIB"`, `"GZIP"`, or `"ZSTD"`).
+std::string CompressPayload(absl::string_view raw,
+                            absl::string_view compression_type) {
+  if (compression_type == "ZSTD") {
+    return CompressZstd(raw);
+  }
+  CHECK(compression_type == "ZLIB" || compression_type == "GZIP")
+      << "Unsupported compression_type: " << compression_type;
+  return CompressZlibOrGzip(raw, compression_type);
 }
 
 // Computes a power-of-two ring buffer size such that the total working set is
@@ -319,6 +345,59 @@ TEST_F(DecodeCompressedOpTest, CorruptedZlibAndGzipReturnDataLoss) {
   }
 }
 
+TEST_F(DecodeCompressedOpTest, EmptyTensorZstd) {
+  ASSERT_THAT(RunDecode("ZSTD", {}), IsOk());
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({0}));
+  EXPECT_EQ(GetOutput(0)->NumElements(), 0);
+}
+
+TEST_F(DecodeCompressedOpTest, BatchZstdRoundTrip) {
+  const std::string small = "hello decode_compressed";
+  const std::string high_ratio(128 << 10, 'a');
+  const std::string medium = GeneratePayload(128 << 10, /*compressible=*/true);
+  const std::string incomp = GeneratePayload(64 << 10, /*compressible=*/false);
+  // A leading frame with empty content (valid, unlike an empty input string)
+  // exercises a zero `Frame_Content_Size`. Repeating `small` after the large
+  // payloads checks that the reused `ZSTD_DCtx` carries no state between
+  // elements.
+  ASSERT_THAT(
+      RunDecode(
+          "ZSTD",
+          {tstring(CompressZstd("")), tstring(CompressZstd(small)),
+           tstring(CompressZstd(high_ratio)), tstring(CompressZstd(medium)),
+           tstring(CompressZstd(incomp)), tstring(CompressZstd(small))}),
+      IsOk());
+  const auto out = GetOutput(0)->flat<tstring>();
+  ASSERT_EQ(out.size(), 6);
+  EXPECT_EQ(out(0), "");
+  EXPECT_EQ(out(1), small);
+  EXPECT_EQ(out(2), high_ratio);
+  EXPECT_EQ(out(3), medium);
+  EXPECT_EQ(out(4), incomp);
+  EXPECT_EQ(out(5), small);
+}
+
+TEST_F(DecodeCompressedOpTest, InvalidAndCorruptedZstdReturnInvalidArgument) {
+  EXPECT_TRUE(absl::IsInvalidArgument(RunDecode("ZSTD", {tstring("")})));
+  EXPECT_TRUE(
+      absl::IsInvalidArgument(RunDecode("ZSTD", {tstring("not compressed")})));
+  // Place a valid element first so the batch allocates `ZSTD_DCtx` before
+  // failing on a later element.
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      RunDecode("ZSTD", {tstring(CompressZstd("valid_first")), tstring("")})));
+
+  // A truncated frame keeps a valid header, so it passes the size checks and
+  // fails inside `ZSTD_decompressDCtx()` after the context has been allocated.
+  std::string truncated =
+      CompressZstd(GeneratePayload(4 << 10, /*compressible=*/true));
+  ASSERT_GE(truncated.size(), 32);
+  truncated.resize(truncated.size() / 2);
+  ASSERT_EQ(ZSTD_getFrameContentSize(truncated.data(), truncated.size()),
+            4 << 10);
+  EXPECT_TRUE(absl::IsInvalidArgument(RunDecode(
+      "ZSTD", {tstring(CompressZstd("valid_first")), tstring(truncated)})));
+}
+
 // `test_benchmark.h` provides `BENCHMARK` and `::benchmark::State` without
 // re-exporting the internal headers that define them (`registration.h`,
 // `state.h`), which do not exist in the benchmark release that open-source
@@ -408,7 +487,7 @@ void RunCompressedBenchmark(::benchmark::State& state,
 
   const std::string raw =
       GeneratePayload(static_cast<size_t>(uncompressed_bytes), compressible);
-  const std::string compressed = CompressZlibOrGzip(raw, compression_type);
+  const std::string compressed = CompressPayload(raw, compression_type);
 
   const size_t bytes_per_tensor =
       static_cast<size_t>(num_elements) * (compressed.size() + sizeof(tstring));
@@ -524,6 +603,29 @@ BENCHMARK(BM_DecodeCompressed_Gzip_Batch)
     ->Args({1 << 10, 1, 64})
     ->Args({4 << 10, 1, 64})
     ->Args({64 << 10, 1, 16});
+
+void BM_DecodeCompressed_Zstd(::benchmark::State& state) {
+  RunCompressedBenchmark(state, "ZSTD");
+}
+BENCHMARK(BM_DecodeCompressed_Zstd)
+    ->ArgPair(4 << 10, 1)
+    ->ArgPair(64 << 10, 1)
+    ->ArgPair(256 << 10, 0)
+    ->ArgPair(512 << 10, 1)
+    ->ArgPair(512 << 10, 0)
+    ->ArgPair(4 << 20, 1)
+    ->ArgPair(4 << 20, 0);
+
+void BM_DecodeCompressed_Zstd_Batch(::benchmark::State& state) {
+  RunCompressedBenchmark(state, "ZSTD", /*num_elements=*/state.range(2));
+}
+BENCHMARK(BM_DecodeCompressed_Zstd_Batch)
+    ->Args({256, 1, 64})
+    ->Args({1 << 10, 1, 64})
+    ->Args({4 << 10, 1, 64})
+    ->Args({4 << 10, 0, 64})
+    ->Args({64 << 10, 1, 16})
+    ->Args({256 << 10, 1, 8});
 // NOLINTEND(misc-include-cleaner)
 
 }  // namespace
