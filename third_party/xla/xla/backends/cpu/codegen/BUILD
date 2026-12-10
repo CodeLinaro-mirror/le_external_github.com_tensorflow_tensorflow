@@ -813,6 +813,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
@@ -903,6 +904,7 @@ xla_cc_test(
     deps = [
         ":builtin_symbols",
         ":ir_compiler",
+        ":kernel_api_ir_builder",
         ":shared_object_linker",
         "//xla/backends/cpu:target_machine_options",
         "//xla/service/cpu:executable_proto_cc",
@@ -1050,6 +1052,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
@@ -1066,6 +1069,7 @@ py_test(
     tags = [
         "no_oss",
     ],
+    type_checking = False,
     deps = [
         "//third_party/py/numpy",
         "//xla/backends/cpu/testlib",
