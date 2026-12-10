@@ -253,7 +253,8 @@ namespace {
 
 absl::Status VerifyPaddedDimensionNotSharded(const Layout& layout,
                                              mlir::Value pad_input,
-                                             mlir::Value pad_output) {
+                                             mlir::Value pad_output,
+                                             bool input_is_local = false) {
   auto input_type = mlir::dyn_cast<mlir::RankedTensorType>(pad_input.getType());
   auto output_type =
       mlir::dyn_cast<mlir::RankedTensorType>(pad_output.getType());
@@ -261,8 +262,18 @@ absl::Status VerifyPaddedDimensionNotSharded(const Layout& layout,
     return absl::InvalidArgumentError(
         "pad op input/output should have statically known shape for SPMD.");
 
-  const auto input_shape = input_type.getShape();
-  const auto output_shape = input_type.getShape();
+  std::vector<int64_t> global_input_shape;
+  llvm::ArrayRef<int64_t> input_shape = input_type.getShape();
+  if (input_is_local) {
+    global_input_shape = layout.GlobalShapeFromLocalShape(input_shape);
+    input_shape = global_input_shape;
+  }
+  const auto output_shape = output_type.getShape();
+  if (input_shape.size() != layout.rank() ||
+      output_shape.size() != layout.rank()) {
+    return absl::InvalidArgumentError(
+        "pad op input/output rank must match layout rank for SPMD.");
+  }
   for (int index = 0; index < layout.rank(); ++index) {
     const int input_shape_for_dim = input_shape[index];
     const int output_shape_for_dim = output_shape[index];
@@ -292,8 +303,8 @@ StatusOr<mlir::Operation*> PadSPMDExpander::ExpandOp(mlir::Operation* op) {
         "pad op with input layout different from op output layout is not yet "
         "supported.");
 
-  TF_RETURN_IF_ERROR(
-      VerifyPaddedDimensionNotSharded(*op_layout, pad_input, pad_output));
+  TF_RETURN_IF_ERROR(VerifyPaddedDimensionNotSharded(
+      *op_layout, pad_input, pad_output, /*input_is_local=*/true));
   return InferSPMDExpandedLocalShape(op);
 }
 

@@ -850,3 +850,23 @@ func.func @main(
   func.return
 }
 }
+
+// -----
+
+// Check that padding over a sharded dimension is rejected.
+module @test_spmd_error_on_pad_sharded_dim {
+func.func @main(
+  %arg0: tensor<4x4xf32> {tf._layout = "sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"},
+  %arg1: tensor<2x2xi32> {tf._layout = "sharding_specs:unsharded,unsharded, mesh:CPU|x=2,y=2|*CPU"}
+) -> (tensor<6x4xf32>) {
+  %0 = "tf_device.cluster"() ({
+    %1 = "tf.DTensorLayout"(%arg0) {global_shape = #tf_type.shape<4x4>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<4x4xf32>) -> tensor<4x4xf32>
+    %2 = "tf.DTensorLayout"(%arg1) {global_shape = #tf_type.shape<2x2>, layout = #dtensor.layout<sharding_specs:unsharded,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<2x2xi32>) -> tensor<2x2xi32>
+    // expected-error @+1 {{Padding over sharded dimension is not allowed.}}
+    %3 = "tf.Pad"(%1, %2) {_layout = ["sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU"]} : (tensor<4x4xf32>, tensor<2x2xi32>) -> tensor<6x4xf32>
+    %4 = "tf.DTensorLayout"(%3) {global_shape = #tf_type.shape<6x4>, layout = #dtensor.layout<sharding_specs:x,unsharded, mesh:CPU|x=2,y=2|*CPU>} : (tensor<6x4xf32>) -> tensor<6x4xf32>
+    tf_device.return %4 : tensor<6x4xf32>
+  }) {_mesh = "CPU|x=2,y=2|*CPU"} : () -> (tensor<6x4xf32>)
+  return %0 : tensor<6x4xf32>
+}
+}
