@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -100,6 +101,17 @@ class CpuAotCompilationOptions : public AotCompilationOptions {
 
 void StripPayloadFromLiteralProto(HloProto& proto);
 
+// Validates that an AOT artifact's sanitizer options are compatible with the
+// host process. Returns InvalidArgumentError for negative msan_track_origins
+// values, and FailedPreconditionError if loading the artifact's object code
+// would fail to link or crash due to incompatible MSan settings.
+absl::Status ValidateSanitizerOptionsForHost(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options);
+// Overload taking explicit host sanitizer settings for testing.
+absl::Status ValidateSanitizerOptionsForHost(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options,
+    bool host_msan_enabled, int host_msan_track_origins);
+
 // This class represents the result of a CPU AOT compilation.
 class CpuAotCompilationResult : public CompiledModule {
  public:
@@ -110,7 +122,9 @@ class CpuAotCompilationResult : public CompiledModule {
       std::unique_ptr<FunctionLibrary> function_library,
       TargetMachineOptionsProto target_machine_options =
           TargetMachineOptionsProto(),
-      std::string data_layout = "");
+      std::string data_layout = "",
+      CompilationResultProto::SanitizerOptions sanitizer_options =
+          CompilationResultProto::SanitizerOptions());
 
   ~CpuAotCompilationResult() override = default;
 
@@ -187,8 +201,8 @@ class CpuAotCompilationResult : public CompiledModule {
       std::optional<size_t> temp_allocation_index,
       std::vector<BufferAllocationInfo> buffer_allocation_infos,
       std::unique_ptr<FunctionLibrary> function_library,
-      TargetMachineOptionsProto target_machine_options,
-      std::string data_layout);
+      TargetMachineOptionsProto target_machine_options, std::string data_layout,
+      CompilationResultProto::SanitizerOptions sanitizer_options);
 
   explicit CpuAotCompilationResult(
       CompilationResultProto proto, std::unique_ptr<HloModule> module,
