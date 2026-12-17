@@ -26,8 +26,11 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/base/call_once.h"
+#include "absl/base/config.h"  // IWYU pragma: keep
+#include "absl/base/dynamic_annotations.h"
 #include "absl/base/optimization.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
@@ -60,6 +63,23 @@ limitations under the License.
 
 namespace xla::cpu {
 namespace internal {
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+constexpr bool kHasMemorySanitizer = true;
+#else
+constexpr bool kHasMemorySanitizer = false;
+#endif
+
+// Annotates whole result buffer slices as initialized under MSan for
+// uninstrumented kernels. Note that for partial in-place updates (e.g.
+// dynamic-update-slice or scatter), untouched bytes in the slice are also
+// marked initialized.
+[[maybe_unused]] static void AnnotateResultsInitialized(
+    absl::Span<const XLA_CPU_KernelArg> results) {
+  for ([[maybe_unused]] const XLA_CPU_KernelArg& res : results) {
+    ABSL_ANNOTATE_MEMORY_IS_INITIALIZED(res.data, res.size);
+  }
+}
 
 // Checks that all buffers are aligned to the minimum alignment. We codegen
 // with the assumption that all buffers are aligned, and if they are not, we
@@ -213,6 +233,7 @@ KernelThunk<num_arguments, num_results>::ExecuteInternal(
   absl::call_once(kernel_init_flag_, [&] {
     // Because thunks are owned by a parent CpuExecutable, we can safely assume
     // that kernel pointer will not change after we find it the first time.
+    is_msan_instrumented_ = params.function_library->is_msan_instrumented();
     absl::StatusOr<FunctionLibrary::Kernel*> kernel_fn =
         params.function_library->ResolveFunction<FunctionLibrary::Kernel>(
             kernel_name_);
@@ -227,9 +248,21 @@ KernelThunk<num_arguments, num_results>::ExecuteInternal(
   ABSL_RETURN_IF_ERROR(kernel_.status());
   Kernel* kernel = &kernel_.value();
 
+  auto maybe_unpoison_results = [&] {
+    if constexpr (kHasMemorySanitizer) {
+      if (ABSL_PREDICT_FALSE(!is_msan_instrumented_ &&
+                             !results_buffers_.empty())) {
+        AnnotateResultsInitialized(absl::Span<const XLA_CPU_KernelArg>(
+            kernel_args.data() + arguments_buffers_.size(),
+            results_buffers_.size()));
+      }
+    }
+  };
+
   // Use a fast path if kernel called just once.
   if (ABSL_PREDICT_TRUE(call_once_)) {
     ABSL_RETURN_IF_ERROR(kernel->CallOnce(kernel_args));
+    maybe_unpoison_results();
     return OkExecuteEvent();
   }
 
@@ -244,11 +277,33 @@ KernelThunk<num_arguments, num_results>::ExecuteInternal(
   // by scheduling tasks into it. HostKernel launch completion will
   // automatically signal KernelThunk execute completion.
   if (ABSL_PREDICT_TRUE(params.intra_op_threadpool)) {
-    return kernel->Launch(num_workgroups_, kernel_args,
-                          params.intra_op_threadpool);
+    auto event = kernel->Launch(num_workgroups_, kernel_args,
+                                params.intra_op_threadpool);
+    if constexpr (kHasMemorySanitizer) {
+      if (ABSL_PREDICT_FALSE(!is_msan_instrumented_ &&
+                             !results_buffers_.empty())) {
+        absl::Span<const XLA_CPU_KernelArg> results(
+            kernel_args.data() + arguments_buffers_.size(),
+            results_buffers_.size());
+        if (event.IsConcrete()) {
+          AnnotateResultsInitialized(results);
+          return event;
+        }
+        absl::InlinedVector<XLA_CPU_KernelArg, 4> results_copy(results.begin(),
+                                                               results.end());
+        // Use `FlatMap` instead of `AndThen` (which runs waiters in LIFO order)
+        // so dependent thunks only run after the result buffers are unpoisoned.
+        return event.FlatMap([results = std::move(results_copy)](ExecuteEvent) {
+          AnnotateResultsInitialized(results);
+          return OkExecuteEvent();
+        });
+      }
+    }
+    return event;
   }
 
   ABSL_RETURN_IF_ERROR(kernel->Launch(num_workgroups_, kernel_args));
+  maybe_unpoison_results();
   return OkExecuteEvent();
 }
 
